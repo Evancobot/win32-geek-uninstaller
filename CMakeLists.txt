@@ -13,6 +13,8 @@ set(UNST_SOURCES
     src/app/single_instance.cpp
     src/ui/main_window.cpp
     src/ui/properties_dialog.cpp
+    src/ui/about_dialog.cpp
+    src/ui/theme.cpp
     src/core/classifier.cpp
     src/core/program_service.cpp
     src/core/enrichment_service.cpp
@@ -23,6 +25,7 @@ set(UNST_SOURCES
     src/infra/string_utils.cpp
     src/infra/settings.cpp
     src/infra/enrich_cache.cpp
+    src/infra/app_strings.cpp
     res/app.rc)
 
 add_executable(unst WIN32 ${UNST_SOURCES})
@@ -52,7 +55,8 @@ if(MSVC)
 endif()
 
 target_link_libraries(unst PRIVATE
-    comctl32 shlwapi advapi32 shell32 user32 gdi32 ole32)
+    comctl32 shlwapi advapi32 shell32 user32 gdi32 ole32
+    comdlg32 dwmapi)
 
 # 发布物命名：x86 -> unst.exe，x64 -> unst64.exe
 if(CMAKE_SIZEOF_VOID_P EQUAL 8)

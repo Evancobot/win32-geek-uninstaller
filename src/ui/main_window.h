@@ -34,12 +34,15 @@ enum MenuId : UINT {
     IDM_VIEW_APPS,
     IDM_VIEW_SYSTEM,
     IDM_VIEW_HIDDEN,
-    IDM_THEME,
-    IDM_LANGUAGE,
+    IDM_THEME_SYSTEM,
+    IDM_THEME_LIGHT,
+    IDM_THEME_DARK,
+    IDM_LANG_ZH,
+    IDM_LANG_EN,
     IDM_ABOUT,
     IDM_HOMEPAGE,
     IDM_PROPERTIES,
-    IDM_CATEGORY_FIRST = 2000  // category buttons: FIRST + category index
+    IDM_CATEGORY_FIRST = 2000  // kept for compatibility; shell uses menus now
 };
 
 class MainWindow {
@@ -57,6 +60,9 @@ private:
     void RegisterClass(HINSTANCE hInstance);
     void CreateControls();
     void BuildMenu();
+    void UpdateMenuState();
+    void ApplyTheme();
+    void ApplyLanguage();
     void LayoutControls();
     void ApplyFont();
     void ApplyCategory(int category);
@@ -64,15 +70,19 @@ private:
     void OnEnumDone(WPARAM wParam, LPARAM lParam);
     void OnEnrich(WPARAM wParam, LPARAM lParam);
     void Refilter();
+    void SortItems();
     void RebuildList();
     void UpdateStatusBar();
+    void UpdateHeaderArrows();
     void SaveSettingsOnExit();
     void OnSearchChanged();
     void OnColumnClick(int column);
-    void SortItems();
     void OpenAboutDialog();
     void ShowContextMenu(int screenX, int screenY);
     void OpenSelectedFolder();
+    void OpenSelectedRegistry();
+    void OpenSelectedWebsite();
+    void ExportHtml();
     void ShowSelectedProperties();
     int  IconIndexFor(const ProgramItem& item,
                        const EnrichInfo* enrich) const;
@@ -82,14 +92,11 @@ private:
     std::wstring CellText(const ProgramItem& item, int column) const;
 
     HWND hwnd_ = nullptr;
-    HWND toolbar_ = nullptr;
-    HWND btnUninstall_ = nullptr;
-    HWND btnRefresh_ = nullptr;
     HWND searchBox_ = nullptr;
-    HWND categoryBar_ = nullptr;
     HWND listView_ = nullptr;
     HWND statusBar_ = nullptr;
     HFONT font_ = nullptr;
+    HBRUSH darkBrush_ = nullptr;
     int dpi_ = 96;
 
     HINSTANCE instance_ = nullptr;

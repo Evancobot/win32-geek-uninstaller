@@ -1,16 +1,23 @@
 #include "ui/main_window.h"
 
+#include <commdlg.h>
 #include <commctrl.h>
+#include <dwmapi.h>
 #include <shellapi.h>
 #include <windowsx.h>
 
 #include <algorithm>
 #include <cwchar>
+#include <fstream>
+#include <string>
 
 #include "app/single_instance.h"
+#include "infra/app_strings.h"
 #include "infra/string_utils.h"
 #include "platform/size_calculator.h"
+#include "ui/about_dialog.h"
 #include "ui/properties_dialog.h"
+#include "ui/theme.h"
 
 namespace unst {
 
@@ -18,9 +25,34 @@ namespace {
 
 constexpr wchar_t kClassName[] = L"UnstMainWindow";
 constexpr int kSearchId = 3001;
+constexpr int kListId = 4001;
+constexpr int kStatusId = 4002;
+const wchar_t kHomepageUrl[] =
+    L"https://github.com/Evancobot/win32-geek-uninstaller";
+const wchar_t kUninstallTail[] =
+    L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall";
 
 int ScaleX(int v, int dpi) { return ::MulDiv(v, dpi, 96); }
 int ScaleY(int v, int dpi) { return ::MulDiv(v, dpi, 96); }
+
+// Registry path for an entry's "Open in Registry Editor" action.
+std::wstring RegistryPathFor(const ProgramItem& item) {
+    switch (item.regRoot) {
+    case RegRoot::Hklm64:
+        return std::wstring(L"HKLM\\") + kUninstallTail + L"\\" + item.keyName;
+    case RegRoot::Hklm32:
+        return std::wstring(L"HKLM\\") + kUninstallTail + L"\\" + item.keyName;
+    case RegRoot::Hkcu:
+        return std::wstring(L"HKCU\\") + kUninstallTail + L"\\" + item.keyName;
+    case RegRoot::Msi:
+        return L"HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion"
+               L"\\Installer\\UserData\\S-1-5-18\\Products\\" + item.keyName
+               + L"\\InstallProperties";
+    case RegRoot::Store:
+        break;
+    }
+    return {};
+}
 
 LRESULT CALLBACK SearchSubclass(HWND h, UINT msg, WPARAM wp, LPARAM lp,
                                 UINT_PTR /*subclassId*/,
@@ -42,6 +74,7 @@ LRESULT CALLBACK SearchSubclass(HWND h, UINT msg, WPARAM wp, LPARAM lp,
 
 MainWindow::~MainWindow() {
     if (font_) ::DeleteObject(font_);
+    if (darkBrush_) ::DeleteObject(darkBrush_);
     if (iconList_) ImageList_Destroy(iconList_);
 }
 
@@ -50,7 +83,7 @@ void MainWindow::RegisterClass(HINSTANCE hInstance) {
     wc.lpfnWndProc = &MainWindow::WndProcThunk;
     wc.hInstance = hInstance;
     wc.hCursor = ::LoadCursorW(nullptr, IDC_ARROW);
-    wc.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_WINDOW + 1);
+    wc.hbrBackground = ::CreateSolidBrush(Theme().windowBg);
     wc.lpszClassName = kClassName;
     wc.hIcon = ::LoadIconW(nullptr, IDI_APPLICATION);
     ::RegisterClassExW(&wc);
@@ -59,28 +92,58 @@ void MainWindow::RegisterClass(HINSTANCE hInstance) {
 bool MainWindow::Create(HINSTANCE hInstance, int showCmd) {
     instance_ = hInstance;
     settings_ = SettingsStore::Load();
+    // Load() may migrate stale geometry in place; keep the in-memory revision
+    // current so the first graceful exit persists it instead of reverting to 0.
+    settings_.uiRevision = kCurrentUiRevision;
     enrichCache_ = EnrichCache::Load();
     activeCategory_ = settings_.lastCategory;
-    dpi_ = static_cast<int>(
-        ::GetDpiForWindow(::GetDesktopWindow()));
+    dpi_ = static_cast<int>(::GetDpiForWindow(::GetDesktopWindow()));
+
+    SetLanguage(static_cast<AppLanguage>(settings_.language));
+    SetDark(ResolveDark(settings_.colorScheme));
 
     RegisterClass(hInstance);
     ApplyFont();
 
-    const int x = settings_.windowX >= 0 ? settings_.windowX
-                                         : CW_USEDEFAULT;
-    const int y = settings_.windowY >= 0 ? settings_.windowY
-                                         : CW_USEDEFAULT;
+    // First run / migration defaults describe the desired CLIENT size in
+    // logical pixels; grow them to a window rect so the usable area is compact
+    // regardless of DPI/caption thickness. Restored geometry is already a
+    // physical outer rect and is reused verbatim.
+    int x = settings_.windowX;
+    int y = settings_.windowY;
+    int w = settings_.windowW;
+    int h = settings_.windowH;
+    if (!settings_.geometryPhysical) {
+        const int clientW = ScaleX(w, dpi_);
+        const int clientH = ScaleY(h, dpi_);
+        RECT rc{0, 0, clientW, clientH};
+        ::AdjustWindowRectEx(&rc, WS_OVERLAPPEDWINDOW, FALSE, 0);
+        w = rc.right - rc.left;
+        h = rc.bottom - rc.top;
+    }
+    if (x < 0 || y < 0) {
+        RECT work = {};
+        ::SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
+        x = work.left + ((work.right - work.left) - w) / 2;
+        y = work.top + ((work.bottom - work.top) - h) / 3;
+    } else {
+        // Keep the title bar reachable even if the saved monitor is gone.
+        RECT work = {};
+        ::SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
+        x = std::max<int>(work.left, std::min<int>(x, work.right - 120));
+        y = std::max<int>(work.top, std::min<int>(y, work.bottom - 80));
+    }
 
     hwnd_ = ::CreateWindowExW(
-        0, kClassName, L"Unst",
-        WS_OVERLAPPEDWINDOW, x, y,
-        ScaleX(settings_.windowW, dpi_), ScaleY(settings_.windowH, dpi_),
+        0, kClassName, T(Sid::AppTitle),
+        WS_OVERLAPPEDWINDOW, x, y, w, h,
         nullptr, nullptr, hInstance, this);
     if (!hwnd_) return false;
 
+    ApplyDarkFrame(hwnd_, IsDark());
     CreateControls();
     BuildMenu();
+    UpdateMenuState();
     LayoutControls();
     ApplyCategory(activeCategory_);
 
@@ -120,64 +183,88 @@ void MainWindow::ApplyFont() {
                           DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
 }
 
+void MainWindow::ApplyTheme() {
+    SetDark(ResolveDark(settings_.colorScheme));
+    ApplyDarkFrame(hwnd_, IsDark());
+
+    if (darkBrush_) {
+        ::DeleteObject(darkBrush_);
+        darkBrush_ = nullptr;
+    }
+
+    // Status bar: dark panel background (text color follows via SB_SETTEXT redraw).
+    if (IsDark()) {
+        ::SendMessageW(statusBar_, SB_SETBKCOLOR, 0,
+                       static_cast<LPARAM>(Theme().headerBg));
+    } else {
+        ::SendMessageW(statusBar_, SB_SETBKCOLOR, 0,
+                       static_cast<LPARAM>(CLR_DEFAULT));
+    }
+    UpdateStatusBar();
+    // Re-register the window background brush; owner-draw controls read
+    // Theme() directly on their color/custom-draw messages.
+    ::SetClassLongPtrW(hwnd_, GCLP_HBRBACKGROUND,
+                       reinterpret_cast<LONG_PTR>(
+                           ::CreateSolidBrush(Theme().windowBg)));
+    ::InvalidateRect(hwnd_, nullptr, TRUE);
+    ::InvalidateRect(listView_, nullptr, TRUE);
+    ::InvalidateRect(statusBar_, nullptr, TRUE);
+    ::InvalidateRect(searchBox_, nullptr, TRUE);
+    UpdateHeaderArrows();
+}
+
+void MainWindow::ApplyLanguage() {
+    SetLanguage(static_cast<AppLanguage>(settings_.language));
+    ::SetWindowTextW(hwnd_, T(Sid::AppTitle));
+
+    // Rebuild columns with localized headers (widths are preserved).
+    const int w0 = ListView_GetColumnWidth(listView_, 0);
+    const int w1 = ListView_GetColumnWidth(listView_, 1);
+    const int w2 = ListView_GetColumnWidth(listView_, 2);
+    const Sid ids[3] = {Sid::ColName, Sid::ColSize, Sid::ColDate};
+    for (int i = 0; i < 3; ++i) {
+        LVCOLUMNW col = {LVCF_TEXT};
+        col.pszText = const_cast<LPWSTR>(T(ids[i]));
+        ListView_SetColumn(listView_, i, &col);
+    }
+    ListView_SetColumnWidth(listView_, 0, w0);
+    ListView_SetColumnWidth(listView_, 1, w1);
+    ListView_SetColumnWidth(listView_, 2, w2);
+
+    ::DestroyMenu(::GetMenu(hwnd_));
+    BuildMenu();
+    UpdateMenuState();
+    ::DrawMenuBar(hwnd_);
+    UpdateStatusBar();
+    UpdateHeaderArrows();
+    ::InvalidateRect(hwnd_, nullptr, TRUE);
+}
+
 void MainWindow::CreateControls() {
     INITCOMMONCONTROLSEX icc = {sizeof(icc)};
     icc.dwICC = ICC_WIN95_CLASSES | ICC_BAR_CLASSES;
     ::InitCommonControlsEx(&icc);
 
-    btnUninstall_ = ::CreateWindowExW(
-        0, L"BUTTON", L"\x5378\x8F7D",  // 卸载
-        WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON | WS_TABSTOP,
-        0, 0, 10, 10, hwnd_, reinterpret_cast<HMENU>(static_cast<UINT_PTR>(IDM_UNINSTALL)),
-        instance_, nullptr);
-
-    btnRefresh_ = ::CreateWindowExW(
-        0, L"BUTTON", L"\x5237\x65B0",  // 刷新
-        WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON | WS_TABSTOP,
-        0, 0, 10, 10, hwnd_, reinterpret_cast<HMENU>(static_cast<UINT_PTR>(IDM_REFRESH)),
-        instance_, nullptr);
-
     searchBox_ = ::CreateWindowExW(
         WS_EX_CLIENTEDGE, L"EDIT", L"",
         WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL | WS_TABSTOP,
-        0, 0, 10, 10, hwnd_, reinterpret_cast<HMENU>(static_cast<UINT_PTR>(kSearchId)),
+        0, 0, 10, 10, hwnd_,
+        reinterpret_cast<HMENU>(static_cast<UINT_PTR>(kSearchId)),
         instance_, nullptr);
     ::SetWindowSubclass(searchBox_, &SearchSubclass, 0,
                         reinterpret_cast<DWORD_PTR>(this));
-
-    categoryBar_ = ::CreateWindowExW(
-        0, WC_BUTTONW, L"",
-        WS_CHILD | WS_VISIBLE | BS_GROUPBOX,
-        0, 0, 10, 10, hwnd_, nullptr, instance_, nullptr);
-
-    static const wchar_t* const cats[] = {
-        L"\x5E94\x7528\x7A0B\x5E8F",      // 应用程序
-        L"\x7CFB\x7EDF\x7EC4\x4EF6",      // 系统组件
-        L"\x9690\x85CF\x6761\x76EE"       // 隐藏条目
-    };
-    for (int i = 0; i < 3; ++i) {
-        HWND b = ::CreateWindowExW(
-            0, WC_BUTTONW, cats[i],
-            WS_CHILD | WS_VISIBLE | BS_AUTORADIOBUTTON
-                | (i == 0 ? WS_GROUP : 0),
-            0, 0, 10, 10, hwnd_,
-            reinterpret_cast<HMENU>(static_cast<UINT_PTR>(IDM_CATEGORY_FIRST + i)),
-            instance_, nullptr);
-        ::SendMessageW(b, WM_SETFONT, reinterpret_cast<WPARAM>(font_), TRUE);
-    }
 
     listView_ = ::CreateWindowExW(
         WS_EX_CLIENTEDGE, WC_LISTVIEWW, L"",
         WS_CHILD | WS_VISIBLE | LVS_REPORT | LVS_OWNERDATA
             | LVS_SHOWSELALWAYS | LVS_SINGLESEL | WS_TABSTOP,
-        0, 0, 10, 10, hwnd_, reinterpret_cast<HMENU>(static_cast<UINT_PTR>(4001)),
+        0, 0, 10, 10, hwnd_,
+        reinterpret_cast<HMENU>(static_cast<UINT_PTR>(kListId)),
         instance_, nullptr);
     ListView_SetExtendedListViewStyle(
         listView_, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER
                        | LVS_EX_LABELTIP);
 
-    // Real 16x16 32-bit icon list; the extra vertical span keeps the row
-    // height comfortable with the scaled font.
     iconList_ = ImageList_Create(ScaleX(16, dpi_), ScaleY(18, dpi_),
                                  ILC_COLOR32, 64, 32);
     ListView_SetImageList(listView_, iconList_, LVSIL_SMALL);
@@ -193,147 +280,162 @@ void MainWindow::CreateControls() {
     LVCOLUMNW col = {LVCF_FMT | LVCF_WIDTH | LVCF_TEXT};
     col.fmt = LVCFMT_LEFT;
     col.cx = settings_.colWidthName;
-    col.pszText = const_cast<LPWSTR>(
-        L"\x7A0B\x5E8F\x540D\x79F0");  // 程序名称
+    col.pszText = const_cast<LPWSTR>(T(Sid::ColName));
     ListView_InsertColumn(listView_, 0, &col);
     col.cx = settings_.colWidthSize;
-    col.pszText = const_cast<LPWSTR>(L"\x5927\x5C0F");  // 大小
+    col.pszText = const_cast<LPWSTR>(T(Sid::ColSize));
     ListView_InsertColumn(listView_, 1, &col);
     col.cx = settings_.colWidthDate;
-    col.pszText = const_cast<LPWSTR>(
-        L"\x5B89\x88C5\x65E5\x671F");  // 安装日期
+    col.pszText = const_cast<LPWSTR>(T(Sid::ColDate));
     ListView_InsertColumn(listView_, 2, &col);
 
     statusBar_ = ::CreateWindowExW(
         0, STATUSCLASSNAMEW, L"",
         WS_CHILD | WS_VISIBLE | SBARS_SIZEGRIP,
-        0, 0, 0, 0, hwnd_, reinterpret_cast<HMENU>(static_cast<UINT_PTR>(4002)),
+        0, 0, 0, 0, hwnd_,
+        reinterpret_cast<HMENU>(static_cast<UINT_PTR>(kStatusId)),
         instance_, nullptr);
-    int parts[] = {ScaleX(360, dpi_), -1};
-    ::SendMessageW(statusBar_, SB_SETPARTS, 2,
-                   reinterpret_cast<LPARAM>(parts));
+    if (IsDark()) {
+        ::SendMessageW(statusBar_, SB_SETBKCOLOR, 0,
+                       static_cast<LPARAM>(Theme().headerBg));
+    }
 
-    for (HWND h : {btnUninstall_, btnRefresh_, searchBox_, categoryBar_,
-                   listView_, statusBar_}) {
-        ::SendMessageW(h, WM_SETFONT, reinterpret_cast<WPARAM>(font_), TRUE);
+    for (HWND ctl : {searchBox_, listView_, statusBar_}) {
+        ::SendMessageW(ctl, WM_SETFONT,
+                       reinterpret_cast<WPARAM>(font_), TRUE);
     }
 }
 
 void MainWindow::BuildMenu() {
     HMENU bar = ::CreateMenu();
 
+    // --- File -------------------------------------------------------------
     HMENU fileMenu = ::CreatePopupMenu();
-    ::AppendMenuW(fileMenu, MF_STRING, IDM_EXPORT_HTML,
-                  L"\x5BFC\x51FA\x4E3A HTML\x2026");  // 导出为 HTML…
+    ::AppendMenuW(fileMenu, MF_STRING, IDM_EXPORT_HTML, T(Sid::FileExportHtml));
     ::AppendMenuW(fileMenu, MF_SEPARATOR, 0, nullptr);
-    ::AppendMenuW(fileMenu, MF_STRING, IDM_EXIT,
-                  L"\x9000\x51FA");  // 退出
+    ::AppendMenuW(fileMenu, MF_STRING, IDM_EXIT, T(Sid::FileExit));
     ::AppendMenuW(bar, MF_POPUP, reinterpret_cast<UINT_PTR>(fileMenu),
-                  L"\x6587\x4EF6(&F)");  // 文件(&F)
+                  T(Sid::MenuFile));
 
+    // --- Action -----------------------------------------------------------
     HMENU actionMenu = ::CreatePopupMenu();
-    ::AppendMenuW(actionMenu, MF_STRING, IDM_UNINSTALL,
-                  L"\x5378\x8F7D\x2026\tEnter");  // 卸载…
-    ::AppendMenuW(actionMenu, MF_STRING, IDM_MODIFY,
-                  L"\x4FEE\x6539\x2026");  // 修改…
-    ::AppendMenuW(actionMenu, MF_STRING, IDM_FORCE_REMOVAL,
-                  L"\x5F3A\x5236\x5378\x8F7D\tShift+Del");  // 强制卸载
+    ::AppendMenuW(actionMenu, MF_STRING, IDM_UNINSTALL, T(Sid::ActionUninstall));
+    ::AppendMenuW(actionMenu, MF_STRING, IDM_MODIFY, T(Sid::ActionModify));
+    ::AppendMenuW(actionMenu, MF_STRING, IDM_FORCE_REMOVAL, T(Sid::ActionForce));
     ::AppendMenuW(actionMenu, MF_SEPARATOR, 0, nullptr);
-    ::AppendMenuW(actionMenu, MF_STRING, IDM_REMOVE_ENTRY,
-                  L"\x5220\x9664\x6761\x76EE");  // 删除条目
+    ::AppendMenuW(actionMenu, MF_STRING, IDM_REMOVE_ENTRY, T(Sid::ActionDeleteEntry));
     ::AppendMenuW(actionMenu, MF_SEPARATOR, 0, nullptr);
-    ::AppendMenuW(actionMenu, MF_STRING, IDM_OPEN_REGISTRY,
-                  L"\x6253\x5F00\x6CE8\x518C\x8868\x9879");  // 打开注册表项
-    ::AppendMenuW(actionMenu, MF_STRING, IDM_OPEN_FOLDER,
-                  L"\x6253\x5F00\x5B89\x88C5\x4F4D\x7F6E");  // 打开安装位置
-    ::AppendMenuW(actionMenu, MF_STRING, IDM_OPEN_WEBSITE,
-                  L"\x7A0B\x5E8F\x4E3B\x9875");  // 程序主页
+    ::AppendMenuW(actionMenu, MF_STRING, IDM_OPEN_REGISTRY, T(Sid::ActionOpenRegistry));
+    ::AppendMenuW(actionMenu, MF_STRING, IDM_OPEN_FOLDER, T(Sid::ActionOpenFolder));
+    ::AppendMenuW(actionMenu, MF_STRING, IDM_OPEN_WEBSITE, T(Sid::ActionOpenWebsite));
     ::AppendMenuW(actionMenu, MF_SEPARATOR, 0, nullptr);
-    ::AppendMenuW(actionMenu, MF_STRING, IDM_PROPERTIES,
-                  L"\x5C5E\x6027\x2026\tAlt+Enter");  // 属性…
+    ::AppendMenuW(actionMenu, MF_STRING, IDM_PROPERTIES, T(Sid::ActionProperties));
     ::AppendMenuW(bar, MF_POPUP, reinterpret_cast<UINT_PTR>(actionMenu),
-                  L"\x64CD\x4F5C(&A)");  // 操作(&A)
+                  T(Sid::MenuAction));
 
+    // --- View -------------------------------------------------------------
     HMENU viewMenu = ::CreatePopupMenu();
-    ::AppendMenuW(viewMenu, MF_STRING, IDM_VIEW_APPS,
-                  L"\x684C\x9762\x5E94\x7528");  // 桌面应用
-    ::AppendMenuW(viewMenu, MF_STRING, IDM_VIEW_SYSTEM,
-                  L"\x7CFB\x7EDF\x7EC4\x4EF6");  // 系统组件
-    ::AppendMenuW(viewMenu, MF_STRING, IDM_VIEW_HIDDEN,
-                  L"\x9690\x85CF\x6761\x76EE");  // 隐藏条目
+    ::AppendMenuW(viewMenu, MF_STRING, IDM_VIEW_APPS, T(Sid::ViewApps));
+    ::AppendMenuW(viewMenu, MF_STRING, IDM_VIEW_SYSTEM, T(Sid::ViewSystem));
+    ::AppendMenuW(viewMenu, MF_STRING, IDM_VIEW_HIDDEN, T(Sid::ViewHidden));
     ::AppendMenuW(viewMenu, MF_SEPARATOR, 0, nullptr);
-    ::AppendMenuW(viewMenu, MF_STRING, IDM_REFRESH,
-                  L"\x5237\x65B0\tF5");  // 刷新
-    ::AppendMenuW(viewMenu, MF_STRING, IDM_THEME,
-                  L"\x914D\x8272\x65B9\x6848");  // 配色方案
-    ::AppendMenuW(viewMenu, MF_STRING, IDM_LANGUAGE,
-                  L"\x754C\x9762\x8BED\x8A00");  // 界面语言
-    ::AppendMenuW(bar, MF_POPUP, reinterpret_cast<UINT_PTR>(viewMenu),
-                  L"\x89C6\x56FE(&V)");  // 视图(&V)
+    ::AppendMenuW(viewMenu, MF_STRING, IDM_REFRESH, T(Sid::ViewRefresh));
+    ::AppendMenuW(viewMenu, MF_SEPARATOR, 0, nullptr);
 
+    HMENU themeMenu = ::CreatePopupMenu();
+    ::AppendMenuW(themeMenu, MF_STRING, IDM_THEME_SYSTEM, T(Sid::ThemeSystem));
+    ::AppendMenuW(themeMenu, MF_STRING, IDM_THEME_LIGHT, T(Sid::ThemeLight));
+    ::AppendMenuW(themeMenu, MF_STRING, IDM_THEME_DARK, T(Sid::ThemeDark));
+    ::AppendMenuW(viewMenu, MF_POPUP | MF_STRING,
+                  reinterpret_cast<UINT_PTR>(themeMenu), T(Sid::ViewTheme));
+
+    HMENU langMenu = ::CreatePopupMenu();
+    ::AppendMenuW(langMenu, MF_STRING, IDM_LANG_ZH, T(Sid::LangZh));
+    ::AppendMenuW(langMenu, MF_STRING, IDM_LANG_EN, T(Sid::LangEn));
+    ::AppendMenuW(viewMenu, MF_POPUP | MF_STRING,
+                  reinterpret_cast<UINT_PTR>(langMenu), T(Sid::ViewLanguage));
+    ::AppendMenuW(bar, MF_POPUP, reinterpret_cast<UINT_PTR>(viewMenu),
+                  T(Sid::MenuView));
+
+    // --- Help -------------------------------------------------------------
     HMENU helpMenu = ::CreatePopupMenu();
-    ::AppendMenuW(helpMenu, MF_STRING, IDM_ABOUT,
-                  L"\x5173\x4E8E Unst\x2026");  // 关于 Unst…
-    ::AppendMenuW(helpMenu, MF_STRING, IDM_HOMEPAGE,
-                  L"\x9879\x76EE\x4E3B\x9875");  // 项目主页
+    ::AppendMenuW(helpMenu, MF_STRING, IDM_ABOUT, T(Sid::HelpAbout));
+    ::AppendMenuW(helpMenu, MF_STRING, IDM_HOMEPAGE, T(Sid::HelpHomepage));
     ::AppendMenuW(bar, MF_POPUP, reinterpret_cast<UINT_PTR>(helpMenu),
-                  L"\x5E2E\x52A9(&H)");  // 帮助(&H)
+                  T(Sid::MenuHelp));
 
     ::SetMenu(hwnd_, bar);
+}
+
+void MainWindow::UpdateMenuState() {
+    HMENU bar = ::GetMenu(hwnd_);
+    if (!bar) return;
+
+    // Radio marks for category (submenu index 1 = Action, 2 = View).
+    HMENU viewMenu = ::GetSubMenu(bar, 2);
+    if (viewMenu) {
+        ::CheckMenuRadioItem(viewMenu, IDM_VIEW_APPS, IDM_VIEW_HIDDEN,
+                             IDM_VIEW_APPS + activeCategory_, MF_BYCOMMAND);
+        ::CheckMenuItem(viewMenu,
+                        IDM_THEME_SYSTEM + settings_.colorScheme,
+                        MF_BYCOMMAND | MF_CHECKED);
+        const UINT langId =
+            settings_.language == static_cast<int>(AppLanguage::EnUS)
+                ? IDM_LANG_EN : IDM_LANG_ZH;
+        ::CheckMenuItem(viewMenu, langId, MF_BYCOMMAND | MF_CHECKED);
+    }
+
+    // Action items that operate on a selection get disabled without one.
+    HMENU actionMenu = ::GetSubMenu(bar, 1);
+    if (actionMenu) {
+        const bool hasSel = SelectedItem() != nullptr;
+        const UINT selItems[] = {
+            IDM_UNINSTALL, IDM_MODIFY, IDM_FORCE_REMOVAL, IDM_REMOVE_ENTRY,
+            IDM_OPEN_REGISTRY, IDM_OPEN_FOLDER, IDM_OPEN_WEBSITE,
+            IDM_PROPERTIES};
+        for (UINT id : selItems) {
+            ::EnableMenuItem(actionMenu, id,
+                             MF_BYCOMMAND | (hasSel ? MF_ENABLED : MF_GRAYED));
+        }
+    }
 }
 
 void MainWindow::LayoutControls() {
     RECT rc;
     ::GetClientRect(hwnd_, &rc);
-    const int pad = ScaleX(8, dpi_);
-    const int rowH = ScaleY(30, dpi_);
-    const int btnW = ScaleX(88, dpi_);
-    const int searchW = ScaleX(240, dpi_);
-    int y = pad;
+    const int pad = ScaleX(10, dpi_);
+    const int editH = ScaleY(24, dpi_);
+    const int searchW = ScaleX(230, dpi_);
 
-    ::MoveWindow(btnUninstall_, pad, y, btnW, rowH, TRUE);
-    ::MoveWindow(btnRefresh_, pad + btnW + ScaleX(8, dpi_), y,
-                 btnW, rowH, TRUE);
-    ::MoveWindow(searchBox_, rc.right - searchW - pad, y + 2,
-                 searchW, rowH - 4, TRUE);
+    // Geek layout: only a search box on top, list fills the rest.
+    ::MoveWindow(searchBox_, rc.right - searchW - pad, pad,
+                 searchW, editH, TRUE);
 
-    const int catY = y + rowH + ScaleY(6, dpi_);
-    const int catH = ScaleY(34, dpi_);
-    ::MoveWindow(categoryBar_, pad, catY,
-                 rc.right - pad * 2, catH, TRUE);
-
-    int bx = pad + ScaleX(10, dpi_);
-    const int bw = ScaleX(110, dpi_);
-    for (int i = 0; i < 3; ++i) {
-        HWND b = ::GetDlgItem(hwnd_, IDM_CATEGORY_FIRST + i);
-        ::MoveWindow(b, bx, catY + ScaleY(7, dpi_), bw,
-                     catH - ScaleY(10, dpi_), TRUE);
-        bx += bw + ScaleX(12, dpi_);
-    }
-
-    const int listTop = catY + catH + ScaleY(6, dpi_);
     RECT sbRect = {};
     ::GetWindowRect(statusBar_, &sbRect);
     int sbH = sbRect.bottom - sbRect.top;
     if (sbH <= 0) sbH = ScaleY(22, dpi_);
+    ::SendMessageW(statusBar_, WM_SIZE, 0, 0);
+
+    const int listTop = pad;
     ::MoveWindow(listView_, pad, listTop,
                  rc.right - pad * 2,
-                 rc.bottom - listTop - sbH - ScaleY(8, dpi_), TRUE);
-    ::SendMessageW(statusBar_, WM_SIZE, 0, 0);
+                 rc.bottom - listTop - sbH - ScaleY(6, dpi_), TRUE);
+
+    int parts[] = {static_cast<int>((rc.right - pad * 2) * 0.55), -1};
+    ::SendMessageW(statusBar_, SB_SETPARTS, 2,
+                   reinterpret_cast<LPARAM>(parts));
 }
 
 void MainWindow::ApplyCategory(int category) {
     activeCategory_ = category;
-    HWND b = ::GetDlgItem(hwnd_, IDM_CATEGORY_FIRST + category);
-    if (b) ::SendMessageW(b, BM_SETCHECK, BST_CHECKED, 0);
     settings_.lastCategory = category;
+    UpdateMenuState();
     Refilter();
 }
 
 void MainWindow::StartRefresh() {
-    ::SetWindowTextW(
-        statusBar_,
-        L"\x6B63\x5728\x679A\x4E3E\x5DF2\x5B89\x88C5\x7A0B\x5E8F\x2026");  // 正在枚举已安装程序…
+    ::SetWindowTextW(statusBar_, T(Sid::StatusEnumerating));
     service_.Refresh(hwnd_, WM_UNST_ENUMDONE);
 }
 
@@ -378,8 +480,7 @@ void MainWindow::OnEnrich(WPARAM wp, LPARAM lp) {
     const int top = ListView_GetTopIndex(listView_);
     int perPage = ListView_GetCountPerPage(listView_);
     if (perPage <= 0) perPage = 1;
-    ListView_RedrawItems(listView_, top,
-                         top + perPage - 1);
+    ListView_RedrawItems(listView_, top, top + perPage - 1);
     UpdateStatusBar();
     FlushProducedCache();
 }
@@ -405,11 +506,11 @@ int MainWindow::IconIndexFor(const ProgramItem& item,
         enrich ? enrich->iconPath : item.iconPath;
     const int index = enrich ? enrich->iconIndex : item.iconIndex;
     if (!path.empty() && path != L"-") {
-        HICON small = nullptr;
-        HICON large = nullptr;
-        if (::ExtractIconExW(path.c_str(), index, &large, &small, 1) >= 1) {
-            hIcon = small ? small : large;
-            if (small && large && small != large) ::DestroyIcon(large);
+        HICON hSmall = nullptr;
+        HICON hLarge = nullptr;
+        if (::ExtractIconExW(path.c_str(), index, &hLarge, &hSmall, 1) >= 1) {
+            hIcon = hSmall ? hSmall : hLarge;
+            if (hSmall && hLarge && hSmall != hLarge) ::DestroyIcon(hLarge);
         }
     }
 
@@ -431,10 +532,8 @@ void MainWindow::Refilter() {
         for (const auto& item : result_->items) {
             if (item.category != wanted) continue;
             if (!searchText_.empty()
-                && !strutil::ContainsIgnoreCase(item.displayName,
-                                                searchText_)
-                && !strutil::ContainsIgnoreCase(item.publisher,
-                                                searchText_)) {
+                && !strutil::ContainsIgnoreCase(item.displayName, searchText_)
+                && !strutil::ContainsIgnoreCase(item.publisher, searchText_)) {
                 continue;
             }
             viewItems_.push_back(&item);
@@ -526,12 +625,10 @@ void MainWindow::UpdateStatusBar() {
         strutil::FormatSizeBytes(totalBytes, anyKnown);
 
     wchar_t left[256] = {};
-    std::swprintf(
-        left, 256,
-        (searchText_.empty()
-             ? L"\x5171 %zu \x4E2A\x7A0B\x5E8F\xFF0C\x603B\x8BA1 %ls"
-             : L"\x7B5B\x9009\x51FA %zu \x4E2A\x7A0B\x5E8F\xFF0C\x603B\x8BA1 %ls"),
-        n, sizeText.c_str());
+    std::swprintf(left, 256,
+                  searchText_.empty() ? T(Sid::StatusTotal)
+                                      : T(Sid::StatusFiltered),
+                  n, sizeText.c_str());
     ::SendMessageW(statusBar_, SB_SETTEXTW, 0,
                    reinterpret_cast<LPARAM>(left));
 
@@ -543,6 +640,25 @@ void MainWindow::UpdateStatusBar() {
         result_->countMsi, static_cast<int>(result_->items.size()));
     ::SendMessageW(statusBar_, SB_SETTEXTW, 1,
                    reinterpret_cast<LPARAM>(right));
+}
+
+void MainWindow::UpdateHeaderArrows() {
+    HWND header = ListView_GetHeader(listView_);
+    if (!header) return;
+    const wchar_t up = 0x25B2;    // black up-pointing triangle
+    const wchar_t down = 0x25BC;  // black down-pointing triangle
+    const Sid base[3] = {Sid::ColName, Sid::ColSize, Sid::ColDate};
+    for (int i = 0; i < 3; ++i) {
+        std::wstring label = T(base[i]);
+        if (i == settings_.sortColumn) {
+            label += settings_.sortAscending ? std::wstring(L"  ") + up
+                                             : std::wstring(L"  ") + down;
+        }
+        LVCOLUMNW col = {LVCF_TEXT};
+        col.pszText = label.data();
+        ListView_SetColumn(listView_, i, &col);
+    }
+    ::InvalidateRect(header, nullptr, TRUE);
 }
 
 const ProgramItem* MainWindow::SelectedItem() const {
@@ -567,32 +683,160 @@ void MainWindow::OnColumnClick(int column) {
         settings_.sortAscending = true;
     }
     SortItems();
+    UpdateHeaderArrows();
     ListView_RedrawItems(listView_, 0,
                          static_cast<int>(viewItems_.size()) - 1);
 }
 
 void MainWindow::OpenSelectedFolder() {
     const ProgramItem* item = SelectedItem();
-    if (!item) return;
+    if (!item) {
+        ::MessageBoxW(hwnd_, T(Sid::MsgNoSelection), T(Sid::AppTitle),
+                      MB_OK | MB_ICONINFORMATION);
+        return;
+    }
     std::wstring location = item->installLocation;
     if (location.empty()) {
         const auto it = enrichInfo_.find(item->id);
         if (it != enrichInfo_.end()) location = it->second.resolvedLocation;
     }
     if (location.empty()) {
-        location =
-            SizeCalculator::InferInstallLocation(item->uninstallString);
+        location = SizeCalculator::InferInstallLocation(item->uninstallString);
     }
     if (location.empty()
-        || ::GetFileAttributesW(location.c_str())
-               == INVALID_FILE_ATTRIBUTES) {
-        ::MessageBoxW(hwnd_,
-                      L"\x6CA1\x6709\x53EF\x7528\x7684\x5B89\x88C5\x4F4D\x7F6E\x3002",  // 没有可用的安装位置。
-                      L"Unst", MB_OK | MB_ICONINFORMATION);
+        || ::GetFileAttributesW(location.c_str()) == INVALID_FILE_ATTRIBUTES) {
+        ::MessageBoxW(hwnd_, T(Sid::MsgNoFolder), T(Sid::AppTitle),
+                      MB_OK | MB_ICONINFORMATION);
         return;
     }
     ::ShellExecuteW(hwnd_, L"explore", location.c_str(), nullptr, nullptr,
                     SW_SHOWNORMAL);
+}
+
+void MainWindow::OpenSelectedRegistry() {
+    const ProgramItem* item = SelectedItem();
+    if (!item) {
+        ::MessageBoxW(hwnd_, T(Sid::MsgNoSelection), T(Sid::AppTitle),
+                      MB_OK | MB_ICONINFORMATION);
+        return;
+    }
+    const std::wstring target = RegistryPathFor(*item);
+    if (target.empty()) {
+        ::MessageBoxW(hwnd_, T(Sid::MsgNoRegistry), T(Sid::AppTitle),
+                      MB_OK | MB_ICONWARNING);
+        return;
+    }
+    // regedit understands a "Computer\<path>" argument and selects the key
+    // when the last-used key is remembered; passing the full path is enough.
+    const std::wstring arg = L"\"" + target + L"\"";
+    HINSTANCE rc = ::ShellExecuteW(hwnd_, L"open", L"regedit.exe",
+                                   arg.c_str(), nullptr, SW_SHOWNORMAL);
+    if (reinterpret_cast<INT_PTR>(rc) <= 32) {
+        ::MessageBoxW(hwnd_, T(Sid::MsgNoRegistry), T(Sid::AppTitle),
+                      MB_OK | MB_ICONWARNING);
+    }
+}
+
+void MainWindow::OpenSelectedWebsite() {
+    const ProgramItem* item = SelectedItem();
+    if (!item) {
+        ::MessageBoxW(hwnd_, T(Sid::MsgNoSelection), T(Sid::AppTitle),
+                      MB_OK | MB_ICONINFORMATION);
+        return;
+    }
+    if (item->urlInfoAbout.empty()) {
+        ::MessageBoxW(hwnd_, T(Sid::MsgNoWebsite), T(Sid::AppTitle),
+                      MB_OK | MB_ICONINFORMATION);
+        return;
+    }
+    ::ShellExecuteW(hwnd_, L"open", item->urlInfoAbout.c_str(), nullptr,
+                    nullptr, SW_SHOWNORMAL);
+}
+
+void MainWindow::ExportHtml() {
+    wchar_t pathBuf[MAX_PATH] = {};
+    OPENFILENAMEW ofn = {sizeof(ofn)};
+    ofn.hwndOwner = hwnd_;
+    ofn.lpstrFilter = T(Sid::ExportHtmlFilter);
+    ofn.lpstrFile = pathBuf;
+    ofn.nMaxFile = MAX_PATH;
+    ofn.lpstrTitle = T(Sid::ExportDialogTitle);
+    ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST;
+    ofn.lpstrDefExt = L"html";
+    ::wcscpy_s(pathBuf, MAX_PATH, T(Sid::ExportDefaultName));
+    if (!::GetSaveFileNameW(&ofn)) return;
+
+    std::ofstream out(pathBuf, std::ios::binary | std::ios::trunc);
+    if (!out) {
+        ::MessageBoxW(hwnd_, T(Sid::ExportFailed), T(Sid::AppTitle),
+                      MB_OK | MB_ICONERROR);
+        return;
+    }
+
+    auto esc = [](const std::wstring& s) -> std::string {
+        std::string u8 = strutil::WidenToUtf8(s);
+        std::string out8;
+        out8.reserve(u8.size() + 16);
+        for (char c : u8) {
+            switch (c) {
+            case '&': out8 += "&amp;"; break;
+            case '<': out8 += "&lt;"; break;
+            case '>': out8 += "&gt;"; break;
+            case '"': out8 += "&quot;"; break;
+            default: out8.push_back(c); break;
+            }
+        }
+        return out8;
+    };
+
+    out << "<!DOCTYPE html>\n<html lang=\""
+        << (GetLanguage() == AppLanguage::EnUS ? "en" : "zh-CN")
+        << "\">\n<head>\n<meta charset=\"utf-8\">\n"
+        << "<title>Unst export</title>\n"
+        << "<style>body{font-family:'Segoe UI',sans-serif;margin:24px;color:#222}"
+        << "table{border-collapse:collapse;width:100%}"
+        << "th,td{border:1px solid #ddd;padding:6px 10px;text-align:left;font-size:13px}"
+        << "th{background:#f3f3f3}</style>\n</head>\n<body>\n"
+        << "<h2>Unst</h2>\n<table>\n<tr><th>"
+        << (GetLanguage() == AppLanguage::EnUS ? "Program" : "程序名称")
+        << "</th><th>"
+        << (GetLanguage() == AppLanguage::EnUS ? "Version" : "版本")
+        << "</th><th>"
+        << (GetLanguage() == AppLanguage::EnUS ? "Publisher" : "发行商")
+        << "</th><th>"
+        << (GetLanguage() == AppLanguage::EnUS ? "Size" : "大小")
+        << "</th><th>"
+        << (GetLanguage() == AppLanguage::EnUS ? "Installed On" : "安装日期")
+        << "</th></tr>\n";
+
+    for (const auto* p : viewItems_) {
+        const auto it = enrichInfo_.find(p->id);
+        std::wstring size;
+        if (it != enrichInfo_.end()
+            && (it->second.sizeKnown || it->second.sizeBytes > 0)) {
+            size = strutil::FormatSizeBytes(it->second.sizeBytes,
+                                            it->second.sizeKnown);
+        } else {
+            size = strutil::FormatSizeKB(p->estimatedSizeKB);
+        }
+        out << "<tr><td>" << esc(p->displayName)
+            << "</td><td>" << esc(p->displayVersion)
+            << "</td><td>" << esc(p->publisher)
+            << "</td><td>" << esc(size)
+            << "</td><td>" << esc(strutil::FormatInstallDate(p->installDate))
+            << "</td></tr>\n";
+    }
+    out << "</table>\n</body>\n</html>\n";
+    out.close();
+
+    wchar_t prompt[1024] = {};
+    std::swprintf(prompt, 1024, T(Sid::ExportDonePrompt), viewItems_.size(),
+                  pathBuf);
+    if (::MessageBoxW(hwnd_, prompt, T(Sid::ExportDoneTitle),
+                      MB_YESNO | MB_ICONQUESTION) == IDYES) {
+        ::ShellExecuteW(hwnd_, L"open", pathBuf, nullptr, nullptr,
+                        SW_SHOWNORMAL);
+    }
 }
 
 void MainWindow::ShowSelectedProperties() {
@@ -607,40 +851,48 @@ void MainWindow::ShowSelectedProperties() {
 void MainWindow::ShowContextMenu(int screenX, int screenY) {
     const ProgramItem* item = SelectedItem();
     HMENU menu = ::CreatePopupMenu();
-    const UINT flags = item ? MF_STRING : MF_STRING | MF_GRAYED;
-    ::AppendMenuW(menu, flags, IDM_UNINSTALL,
-                  L"\x5378\x8F7D\x2026");  // 卸载…
+    const UINT on = MF_STRING;
+    const UINT off = MF_STRING | MF_GRAYED;
+    const UINT st = item ? on : off;
+    ::AppendMenuW(menu, st, IDM_UNINSTALL, T(Sid::ActionUninstall));
+    ::AppendMenuW(menu, st, IDM_MODIFY, T(Sid::ActionModify));
+    ::AppendMenuW(menu, st, IDM_FORCE_REMOVAL, T(Sid::ActionForce));
     ::AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    ::AppendMenuW(menu, item ? MF_STRING : MF_STRING | MF_GRAYED,
-                  IDM_OPEN_FOLDER,
-                  L"\x6253\x5F00\x5B89\x88C5\x4F4D\x7F6E");  // 打开安装位置
-    ::AppendMenuW(menu, item ? MF_STRING : MF_STRING | MF_GRAYED,
-                  IDM_PROPERTIES,
-                  L"\x5C5E\x6027\x2026\tAlt+Enter");  // 属性…
-    ::TrackPopupMenu(menu, TPM_RIGHTBUTTON | TPM_RETURNCMD,
-                     screenX, screenY, 0, hwnd_, nullptr);
+    ::AppendMenuW(menu, st, IDM_REMOVE_ENTRY, T(Sid::ActionDeleteEntry));
+    ::AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    ::AppendMenuW(menu, st, IDM_OPEN_REGISTRY, T(Sid::ActionOpenRegistry));
+    ::AppendMenuW(menu, st, IDM_OPEN_FOLDER, T(Sid::ActionOpenFolder));
+    ::AppendMenuW(menu, st, IDM_OPEN_WEBSITE, T(Sid::ActionOpenWebsite));
+    ::AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    ::AppendMenuW(menu, st, IDM_PROPERTIES, T(Sid::ActionProperties));
+    const int cmd = ::TrackPopupMenu(
+        menu, TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_NONOTIFY,
+        screenX, screenY, 0, hwnd_, nullptr);
     ::DestroyMenu(menu);
+    if (cmd) ::SendMessageW(hwnd_, WM_COMMAND, MAKEWPARAM(cmd, 0), 0);
 }
 
 void MainWindow::OpenAboutDialog() {
-    std::wstring text =
-        L"Unst 0.1\n\n"
-        L"\x900F\x660E\x3001\x79BB\x7EBF\x3001\x53EF\x56DE\x6EDA\x7684\x7A0B\x5E8F\x5378\x8F7D\x5DE5\x5177\x3002\n"  // 透明、离线、可回滚的程序卸载工具。
-        L"\x6E05\x6D01\x5BA4\x81\x72EC\x7ACB\x5B9E\x73B0\xFF0C\x672A\x4F7F\x7528\x4EFB\x4F55\x7B2C\x4E09\x65B9\x5546\x4E1A\x4EE3\x7801\x3002\n"  // 清洁室独立实现，未使用任何第三方商业代码。
-        L"\x5F53\x524D\x9636\x6BB6\xFF1A\x53EA\x8BFB\x679A\x4E3E\xFF08W1/W2\xFF09";  // 当前阶段：只读枚举（W1/W2）
-    ::MessageBoxW(hwnd_, text.c_str(),
-                  L"\x5173\x4E8E Unst", MB_OK | MB_ICONINFORMATION);
+    AboutDialog::ShowModal(instance_, hwnd_);
 }
 
 void MainWindow::SaveSettingsOnExit() {
     WINDOWPLACEMENT wp = {sizeof(wp)};
     ::GetWindowPlacement(hwnd_, &wp);
     settings_.maximized = (wp.showCmd == SW_MAXIMIZE);
-    RECT r = wp.rcNormalPosition;
+
+    // Under PerMonitorV2, GetWindowRect may report DPI-virtualized bounds.
+    // DWM extended-frame bounds return the true physical outer rectangle.
+    RECT r;
+    if (FAILED(::DwmGetWindowAttribute(hwnd_, DWMWA_EXTENDED_FRAME_BOUNDS,
+                                       &r, sizeof(r)))) {
+        ::GetWindowRect(hwnd_, &r);
+    }
     settings_.windowX = r.left;
     settings_.windowY = r.top;
     settings_.windowW = r.right - r.left;
     settings_.windowH = r.bottom - r.top;
+    settings_.geometryPhysical = true;
     settings_.colWidthName = ListView_GetColumnWidth(listView_, 0);
     settings_.colWidthSize = ListView_GetColumnWidth(listView_, 1);
     settings_.colWidthDate = ListView_GetColumnWidth(listView_, 2);
@@ -655,14 +907,76 @@ LRESULT MainWindow::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
     case WM_GETMINMAXINFO: {
         auto* mmi = reinterpret_cast<MINMAXINFO*>(lp);
-        mmi->ptMinTrackSize.x = ScaleX(640, dpi_);
-        mmi->ptMinTrackSize.y = ScaleY(420, dpi_);
+        mmi->ptMinTrackSize.x = ScaleX(560, dpi_);
+        mmi->ptMinTrackSize.y = ScaleY(380, dpi_);
         return 0;
+    }
+
+    case WM_DPICHANGED: {
+        const int newDpi = HIWORD(wp);
+        dpi_ = newDpi;
+        ApplyFont();
+        for (HWND ctl : {searchBox_, listView_, statusBar_}) {
+            ::SendMessageW(ctl, WM_SETFONT,
+                           reinterpret_cast<WPARAM>(font_), TRUE);
+        }
+        auto* suggested = reinterpret_cast<RECT*>(lp);
+        ::SetWindowPos(hwnd, nullptr,
+                       suggested->left, suggested->top,
+                       suggested->right - suggested->left,
+                       suggested->bottom - suggested->top,
+                       SWP_NOZORDER | SWP_NOACTIVATE);
+        LayoutControls();
+        return 0;
+    }
+
+    // Dark theme for classic controls.
+    case WM_CTLCOLOREDIT:
+    case WM_CTLCOLORLISTBOX: {
+        if (!IsDark()) break;
+        HDC hdc = reinterpret_cast<HDC>(wp);
+        ::SetBkColor(hdc, Theme().controlBg);
+        ::SetTextColor(hdc, Theme().text);
+        if (!darkBrush_) darkBrush_ = ::CreateSolidBrush(Theme().controlBg);
+        return reinterpret_cast<LRESULT>(darkBrush_);
+    }
+
+    case WM_ERASEBKGND: {
+        if (!IsDark()) break;
+        RECT rc;
+        ::GetClientRect(hwnd, &rc);
+        HBRUSH b = ::CreateSolidBrush(Theme().windowBg);
+        ::FillRect(reinterpret_cast<HDC>(wp), &rc, b);
+        ::DeleteObject(b);
+        return 1;
     }
 
     case WM_NOTIFY: {
         auto* nm = reinterpret_cast<NMHDR*>(lp);
-        if (nm->idFrom == 4001) {
+        if (nm->idFrom == kListId) {
+            if (nm->code == NM_CUSTOMDRAW) {
+                auto* cd = reinterpret_cast<NMLVCUSTOMDRAW*>(lp);
+                switch (cd->nmcd.dwDrawStage) {
+                case CDDS_PREPAINT:
+                    return CDRF_NOTIFYITEMDRAW;
+                case CDDS_ITEMPREPAINT: {
+                    const bool selected =
+                        (cd->nmcd.uItemState & CDIS_SELECTED) != 0;
+                    if (IsDark()) {
+                        cd->clrTextBk = selected ? Theme().selectedBg
+                                                 : Theme().windowBg;
+                        cd->clrText = selected ? Theme().selectedText
+                                               : Theme().text;
+                    } else if (selected) {
+                        cd->clrTextBk = Theme().selectedBg;
+                        cd->clrText = Theme().selectedText;
+                    }
+                    return CDRF_DODEFAULT;
+                }
+                default:
+                    return CDRF_DODEFAULT;
+                }
+            }
             if (nm->code == LVN_GETDISPINFOW) {
                 auto* di = reinterpret_cast<NMLVDISPINFOW*>(lp);
                 const int idx = di->item.iItem;
@@ -692,18 +1006,35 @@ LRESULT MainWindow::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 ShowSelectedProperties();
                 return 0;
             }
-            if (nm->code == LVN_ODCACHEHINT || nm->code == LVN_GETEMPTYMARKUP) {
-                if (nm->code == LVN_GETEMPTYMARKUP) {
-                    auto* em = reinterpret_cast<NMLVEMPTYMARKUP*>(lp);
-                    const wchar_t* hint = searchText_.empty()
-                        ? L"\x6B64\x5206\x7C7B\x4E0B\x6682\x65E0\x7A0B\x5E8F"
-                        : L"\x6CA1\x6709\x5339\x914D\x9879\xFF0C\x6309 ESC \x91CD\x7F6E";
-                    ::wcsncpy_s(em->szMarkup, _countof(em->szMarkup),
-                                hint, _TRUNCATE);
-                    em->dwFlags = EMF_CENTERED;
-                    return TRUE;
-                }
+            if (nm->code == LVN_ITEMCHANGED) {
+                UpdateMenuState();
                 return 0;
+            }
+            if (nm->code == LVN_ODCACHEHINT) {
+                return 0;
+            }
+            if (nm->code == LVN_GETEMPTYMARKUP) {
+                auto* em = reinterpret_cast<NMLVEMPTYMARKUP*>(lp);
+                const wchar_t* hint = searchText_.empty()
+                    ? T(Sid::EmptyNoPrograms)
+                    : T(Sid::EmptyNoMatch);
+                ::wcsncpy_s(em->szMarkup, _countof(em->szMarkup),
+                            hint, _TRUNCATE);
+                em->dwFlags = EMF_CENTERED;
+                return TRUE;
+            }
+        }
+        // Header custom draw: dark background + light text.
+        if (nm->idFrom == 0 && nm->code == NM_CUSTOMDRAW && IsDark()) {
+            auto* cd = reinterpret_cast<NMCUSTOMDRAW*>(lp);
+            if (cd->dwDrawStage == CDDS_PREPAINT) {
+                RECT rc = cd->rc;
+                HBRUSH b = ::CreateSolidBrush(Theme().headerBg);
+                ::FillRect(cd->hdc, &rc, b);
+                ::DeleteObject(b);
+                ::SetTextColor(cd->hdc, Theme().text);
+                ::SetBkMode(cd->hdc, TRANSPARENT);
+                return CDRF_DODEFAULT;
             }
         }
         break;
@@ -715,10 +1046,6 @@ LRESULT MainWindow::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             OnSearchChanged();
             return 0;
         }
-        if (id >= IDM_CATEGORY_FIRST && id < IDM_CATEGORY_FIRST + 3) {
-            ApplyCategory(static_cast<int>(id - IDM_CATEGORY_FIRST));
-            return 0;
-        }
         switch (id) {
         case IDM_REFRESH:
             StartRefresh();
@@ -728,6 +1055,13 @@ LRESULT MainWindow::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         case IDM_ABOUT:
             OpenAboutDialog();
+            return 0;
+        case IDM_HOMEPAGE:
+            ::ShellExecuteW(hwnd, L"open", kHomepageUrl, nullptr, nullptr,
+                            SW_SHOWNORMAL);
+            return 0;
+        case IDM_EXPORT_HTML:
+            ExportHtml();
             return 0;
         case IDM_VIEW_APPS:
             ApplyCategory(0);
@@ -741,23 +1075,36 @@ LRESULT MainWindow::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case IDM_OPEN_FOLDER:
             OpenSelectedFolder();
             return 0;
+        case IDM_OPEN_REGISTRY:
+            OpenSelectedRegistry();
+            return 0;
+        case IDM_OPEN_WEBSITE:
+            OpenSelectedWebsite();
+            return 0;
         case IDM_PROPERTIES:
             ShowSelectedProperties();
+            return 0;
+        case IDM_THEME_SYSTEM:
+        case IDM_THEME_LIGHT:
+        case IDM_THEME_DARK:
+            settings_.colorScheme =
+                static_cast<int>(id - IDM_THEME_SYSTEM);
+            SettingsStore::Save(settings_);
+            ApplyTheme();
+            UpdateMenuState();
+            return 0;
+        case IDM_LANG_ZH:
+        case IDM_LANG_EN:
+            settings_.language = (id == IDM_LANG_EN) ? 1 : 0;
+            SettingsStore::Save(settings_);
+            ApplyLanguage();
             return 0;
         case IDM_UNINSTALL:
         case IDM_MODIFY:
         case IDM_FORCE_REMOVAL:
         case IDM_REMOVE_ENTRY:
-        case IDM_OPEN_REGISTRY:
-        case IDM_OPEN_WEBSITE:
-        case IDM_EXPORT_HTML:
-        case IDM_THEME:
-        case IDM_LANGUAGE:
-        case IDM_HOMEPAGE:
-            ::MessageBoxW(
-                hwnd,
-                L"\x8BE5\x529F\x80FD\x5C06\x5728 W4\x2D W6 \x9636\x6BB5\x5B9E\x73B0\x3002",  // 该功能将在 W4–W6 阶段实现。
-                L"Unst", MB_OK | MB_ICONINFORMATION);
+            ::MessageBoxW(hwnd, T(Sid::MsgComingSoon), T(Sid::AppTitle),
+                          MB_OK | MB_ICONINFORMATION);
             return 0;
         default:
             break;

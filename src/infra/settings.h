@@ -14,10 +14,16 @@ struct Settings {
     int colWidthDate = 140;
     int windowX = -1;
     int windowY = -1;
-    int windowW = 900;
-    int windowH = 600;
+    // Geek-like compact default; logical pixels, scaled by DPI at use time.
+    int windowW = 780;
+    int windowH = 520;
     bool maximized = false;
+    int uiRevision = 0;           // UI layout generation; old geometry reset on bump
+    bool geometryPhysical = false; // windowW/H already stored as physical pixels
 };
+
+// Bumped when the shell layout changes so stale/huge saved geometry is dropped.
+constexpr int kCurrentUiRevision = 1;
 
 // prefs.xml under %APPDATA%\Unst; if portable.flag exists next to the exe,
 // prefs.xml is stored next to the exe instead. Read failures fall back to

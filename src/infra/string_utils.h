@@ -17,4 +17,8 @@ std::wstring FormatSizeBytes(uint64_t bytes, bool known);
 // Minimal JSON string escaping for CLI output.
 std::wstring EscapeJson(const std::wstring& s);
 
+// UTF-8 <-> UTF-16 conversions.
+std::wstring Utf8ToWiden(const std::string& utf8);
+std::string WidenToUtf8(const std::wstring& wide);
+
 } // namespace unst::strutil

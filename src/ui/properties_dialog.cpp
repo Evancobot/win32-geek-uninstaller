@@ -5,7 +5,9 @@
 #include <string>
 #include <vector>
 
+#include "infra/app_strings.h"
 #include "infra/string_utils.h"
+#include "ui/theme.h"
 
 namespace unst {
 
@@ -15,42 +17,33 @@ constexpr wchar_t kDlgClass[] = L"UnstPropertiesDialog";
 constexpr int kCloseId = 5001;
 
 struct Row {
-    const wchar_t* label;
+    Sid label;
     std::wstring value;
 };
 
-const wchar_t* RootLabel(RegRoot root) {
+Sid RootSid(RegRoot root) {
     switch (root) {
-    case RegRoot::Hklm64:
-        return L"HKLM 64\x4F4D";  // HKLM 64位
-    case RegRoot::Hklm32:
-        return L"HKLM 32\x4F4D (WOW64)";  // HKLM 32位 (WOW64)
-    case RegRoot::Hkcu:
-        return L"HKCU \x7528\x6237";  // HKCU 用户
-    case RegRoot::Msi:
-        return L"MSI \x4EA7\x54C1";  // MSI 产品
-    case RegRoot::Store:
-        return L"Microsoft Store";
+    case RegRoot::Hklm64: return Sid::RootHklm64;
+    case RegRoot::Hklm32: return Sid::RootHklm32;
+    case RegRoot::Hkcu:   return Sid::RootHkcu;
+    case RegRoot::Msi:    return Sid::RootMsi;
+    case RegRoot::Store:  return Sid::RootStore;
     }
-    return L"?";
+    return Sid::PlaceholderDash;
 }
 
-const wchar_t* SourceLabel(SizeSource s) {
+Sid SourceSid(SizeSource s) {
     switch (s) {
-    case SizeSource::Measured:
-        return L"\x5B9E\x65F6\x6D4B\x91CF";  // 实时测量
-    case SizeSource::Cached:
-        return L"\x7F13\x5B58";  // 缓存
-    case SizeSource::Estimated:
-        return L"\x6CE8\x518C\x8868\x4F30\x8BA1";  // 注册表估计
-    case SizeSource::None:
-        break;
+    case SizeSource::Measured:  return Sid::SourceMeasured;
+    case SizeSource::Cached:    return Sid::SourceCached;
+    case SizeSource::Estimated: return Sid::SourceEstimated;
+    case SizeSource::None:      break;
     }
-    return L"\x672A\x77E5";  // 未知
+    return Sid::SourceUnknown;
 }
 
 std::wstring OrPlaceholder(const std::wstring& s) {
-    return s.empty() ? std::wstring(L"-") : s;
+    return s.empty() ? std::wstring(T(Sid::PlaceholderDash)) : s;
 }
 
 struct DialogState {
@@ -58,6 +51,7 @@ struct DialogState {
     HWND owner;
     std::vector<Row> rows;
     HFONT font;
+    HBRUSH brush;
     bool done;
 };
 
@@ -80,6 +74,8 @@ INT_PTR CALLBACK DlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                                  FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
                                  CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
                                  DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
+        st->brush = ::CreateSolidBrush(
+            IsDark() ? Theme().controlBg : Theme().windowBg);
 
         const int labelW = sx(108);
         const int pad = sx(14);
@@ -89,7 +85,7 @@ INT_PTR CALLBACK DlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
         for (const auto& row : st->rows) {
             HWND label = ::CreateWindowExW(
-                0, L"STATIC", row.label,
+                0, L"STATIC", T(row.label),
                 WS_CHILD | WS_VISIBLE | SS_RIGHT | SS_CENTERIMAGE,
                 pad, y, labelW, sy(22), hwnd, nullptr, st->instance, nullptr);
             ::SendMessageW(label, WM_SETFONT,
@@ -107,8 +103,7 @@ INT_PTR CALLBACK DlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
 
         HWND closeBtn = ::CreateWindowExW(
-            0, L"BUTTON",
-            L"\x5173\x95ED",  // 关闭
+            0, L"BUTTON", T(Sid::BtnClose),
             WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON | WS_TABSTOP,
             cs->cx - pad - sx(96), y + sy(6), sx(96), sy(28),
             hwnd, reinterpret_cast<HMENU>(static_cast<UINT_PTR>(kCloseId)),
@@ -117,6 +112,31 @@ INT_PTR CALLBACK DlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                        reinterpret_cast<WPARAM>(st->font), TRUE);
         return 0;
     }
+
+    case WM_CTLCOLORSTATIC:
+    case WM_CTLCOLOREDIT: {
+        HDC hdc = reinterpret_cast<HDC>(wp);
+        if (IsDark()) {
+            ::SetBkColor(hdc, Theme().controlBg);
+            ::SetTextColor(hdc, Theme().text);
+        } else {
+            ::SetBkColor(hdc, Theme().windowBg);
+            ::SetTextColor(hdc, Theme().text);
+        }
+        return reinterpret_cast<LRESULT>(st ? st->brush
+                                            : ::GetStockObject(WHITE_BRUSH));
+    }
+
+    case WM_ERASEBKGND:
+        if (!IsDark()) break;
+        {
+            RECT rc;
+            ::GetClientRect(hwnd, &rc);
+            HBRUSH b = ::CreateSolidBrush(Theme().windowBg);
+            ::FillRect(reinterpret_cast<HDC>(wp), &rc, b);
+            ::DeleteObject(b);
+        }
+        return 1;
 
     case WM_COMMAND:
         if (LOWORD(wp) == kCloseId) {
@@ -132,6 +152,7 @@ INT_PTR CALLBACK DlgProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_DESTROY:
         if (st) {
             if (st->font) ::DeleteObject(st->font);
+            if (st->brush) ::DeleteObject(st->brush);
             st->done = true;
         }
         ::PostQuitMessage(0);
@@ -166,28 +187,24 @@ void PropertiesDialog::ShowModal(HINSTANCE instance, HWND owner,
     st.owner = owner;
     st.done = false;
     st.font = nullptr;
+    st.brush = nullptr;
 
-    auto add = [&st](const wchar_t* label, std::wstring value) {
+    auto add = [&st](Sid label, std::wstring value) {
         st.rows.push_back(Row{label, std::move(value)});
     };
 
-    add(L"\x540D\x79F0",  // 名称
-        OrPlaceholder(item.displayName));
-    add(L"\x7248\x672C",  // 版本
-        OrPlaceholder(item.displayVersion));
-    add(L"\x53D1\x884C\x5546",  // 发行商
-        OrPlaceholder(item.publisher));
-    add(L"\x5B89\x88C5\x65E5\x671F",  // 安装日期
+    add(Sid::PropName, OrPlaceholder(item.displayName));
+    add(Sid::PropVersion, OrPlaceholder(item.displayVersion));
+    add(Sid::PropPublisher, OrPlaceholder(item.publisher));
+    add(Sid::PropInstallDate,
         OrPlaceholder(strutil::FormatInstallDate(item.installDate)));
 
     std::wstring location = item.installLocation;
     if (location.empty() && enrich && !enrich->resolvedLocation.empty()) {
         location = enrich->resolvedLocation;
     }
-    add(L"\x5B89\x88C5\x4F4D\x7F6E", OrPlaceholder(location));  // 安装位置
-
-    add(L"\x5378\x8F7D\x547D\x4EE4",  // 卸载命令
-        OrPlaceholder(item.uninstallString));
+    add(Sid::PropLocation, OrPlaceholder(location));
+    add(Sid::PropUninstallCmd, OrPlaceholder(item.uninstallString));
 
     std::wstring sizeText;
     if (enrich && enrich->sizeKnown) {
@@ -198,22 +215,20 @@ void PropertiesDialog::ShowModal(HINSTANCE instance, HWND owner,
     } else if (item.estimatedSizeKB != 0) {
         sizeText = strutil::FormatSizeKB(item.estimatedSizeKB);
     } else {
-        sizeText = L"-";
+        sizeText = T(Sid::PlaceholderDash);
     }
-    add(L"\x5927\x5C0F", sizeText);  // 大小
+    add(Sid::PropSize, sizeText);
 
     SizeSource source = enrich ? enrich->sizeSource : SizeSource::None;
     if (source == SizeSource::None && item.estimatedSizeKB != 0) {
         source = SizeSource::Estimated;
     }
-    add(L"\x6570\x636E\x6765\x6E90", SourceLabel(source));  // 数据来源
-
-    add(L"\x6CE8\x518C\x8868\x6839", RootLabel(item.regRoot));  // 注册表根
-    add(L"\x6761\x76EE\x952E\x540D", OrPlaceholder(item.keyName));  // 条目键名
+    add(Sid::PropSizeSource, std::wstring(T(SourceSid(source))));
+    add(Sid::PropRegRoot, std::wstring(T(RootSid(item.regRoot))));
+    add(Sid::PropKeyName, OrPlaceholder(item.keyName));
 
     if (enrich && !enrich->iconPath.empty() && enrich->iconPath != L"-") {
-        add(L"\x56FE\x6807\x6587\x4EF6",  // 图标文件
-            enrich->iconPath);
+        add(Sid::PropIconFile, enrich->iconPath);
     }
 
     const int dpi = owner ? ::GetDpiForWindow(owner) : 96;
@@ -231,11 +246,11 @@ void PropertiesDialog::ShowModal(HINSTANCE instance, HWND owner,
         + ((rcOwner.bottom - rcOwner.top) - height) / 4;
 
     HWND hwnd = ::CreateWindowExW(
-        WS_EX_DLGMODALFRAME, kDlgClass,
-        L"\x5C5E\x6027",  // 属性
+        WS_EX_DLGMODALFRAME, kDlgClass, T(Sid::PropsTitle),
         WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
         x, y, width, height, owner, nullptr, instance, &st);
     if (!hwnd) return;
+    ApplyDarkFrame(hwnd, IsDark());
 
     ::EnableWindow(owner, FALSE);
     MSG msg;

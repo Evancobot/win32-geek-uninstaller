@@ -99,6 +99,21 @@ Settings SettingsStore::Load() {
     s.windowW       = ReadInt(xml, "WindowW", s.windowW);
     s.windowH       = ReadInt(xml, "WindowH", s.windowH);
     s.maximized     = ReadInt(xml, "Maximized", s.maximized ? 1 : 0) != 0;
+    s.uiRevision    = ReadInt(xml, "UIRevision", 0);
+    s.geometryPhysical =
+        ReadInt(xml, "GeometryPhysical", 0) != 0;
+
+    // Pre-revision builds (W1-W3) saved oversized window rects; drop their
+    // geometry so the new compact Geek-like default applies once.
+    if (s.uiRevision < kCurrentUiRevision) {
+        s.windowX = -1;
+        s.windowY = -1;
+        s.windowW = 780;
+        s.windowH = 520;
+        s.maximized = false;
+        s.uiRevision = kCurrentUiRevision;
+        s.geometryPhysical = false;  // defaults above are logical pixels
+    }
     return s;
 }
 
@@ -119,6 +134,9 @@ void SettingsStore::Save(const Settings& s) {
         << "  <WindowW>" << s.windowW << "</WindowW>\n"
         << "  <WindowH>" << s.windowH << "</WindowH>\n"
         << "  <Maximized>" << (s.maximized ? 1 : 0) << "</Maximized>\n"
+        << "  <UIRevision>" << s.uiRevision << "</UIRevision>\n"
+        << "  <GeometryPhysical>" << (s.geometryPhysical ? 1 : 0)
+        << "</GeometryPhysical>\n"
         << "</UnstPrefs>\n";
 
     const std::wstring path = PrefsPath();
