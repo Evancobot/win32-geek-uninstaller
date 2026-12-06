@@ -1,0 +1,11 @@
+/build/
+/out/
+/.vs/
+*.user
+*.pdb
+*.ilk
+*.obj
+*.log
+prefs.xml
+prefs.xml.tmp
+portable.flag

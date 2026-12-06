@@ -1,0 +1,49 @@
+#pragma once
+#include <windows.h>
+
+#include <cstdint>
+#include <string>
+
+namespace unst {
+
+enum class RegRoot {
+    Hklm64,   // HKLM 64-bit view, KEY_WOW64_64KEY
+    Hklm32,   // HKLM 32-bit view, KEY_WOW64_32KEY
+    Hkcu,     // per-user
+    Msi,      // MSI product InstallProperties
+    Store     // Microsoft Store package (W6)
+};
+
+enum class Category {
+    Apps,     // ordinary desktop programs
+    System,   // SystemComponent=1 or ParentKeyName present
+    Hidden    // no DisplayName / ReleaseType / explicit hidden
+};
+
+struct ProgramItem {
+    std::wstring id;                 // FNV-1a hash of source + key name
+    std::wstring keyName;            // registry subkey name under Uninstall
+    RegRoot      regRoot = RegRoot::Hklm64;
+    Category     category = Category::Apps;
+
+    std::wstring displayName;
+    std::wstring displayVersion;
+    std::wstring publisher;
+    std::wstring installDate;        // raw YYYYMMDD, may be empty
+    std::wstring installLocation;
+    std::wstring uninstallString;
+    std::wstring quietUninstallString;
+    std::wstring modifyPath;
+    std::wstring displayIcon;
+    std::wstring urlInfoAbout;
+
+    uint32_t estimatedSizeKB = 0;    // 0 = not provided
+    bool     systemComponent = false;
+    bool     windowsInstaller = false;
+
+    // Filled by later milestones (W3+)
+    uint64_t sizeBytes = 0;          // 0 = unknown for now
+    bool     sizeKnown = false;
+};
+
+} // namespace unst
