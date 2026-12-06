@@ -1,11 +1,15 @@
 #pragma once
 #include <windows.h>
+#include <commctrl.h>
 
 #include <memory>
+#include <unordered_map>
 #include <vector>
 
+#include "core/enrichment_service.h"
 #include "core/program_item.h"
 #include "core/program_service.h"
+#include "infra/enrich_cache.h"
 #include "infra/settings.h"
 #include "platform/program_enumerator.h"
 
@@ -34,6 +38,7 @@ enum MenuId : UINT {
     IDM_LANGUAGE,
     IDM_ABOUT,
     IDM_HOMEPAGE,
+    IDM_PROPERTIES,
     IDM_CATEGORY_FIRST = 2000  // category buttons: FIRST + category index
 };
 
@@ -57,6 +62,7 @@ private:
     void ApplyCategory(int category);
     void StartRefresh();
     void OnEnumDone(WPARAM wParam, LPARAM lParam);
+    void OnEnrich(WPARAM wParam, LPARAM lParam);
     void Refilter();
     void RebuildList();
     void UpdateStatusBar();
@@ -65,6 +71,12 @@ private:
     void OnColumnClick(int column);
     void SortItems();
     void OpenAboutDialog();
+    void ShowContextMenu(int screenX, int screenY);
+    void OpenSelectedFolder();
+    void ShowSelectedProperties();
+    int  IconIndexFor(const ProgramItem& item,
+                       const EnrichInfo* enrich) const;
+    void FlushProducedCache();
 
     const ProgramItem* SelectedItem() const;
     std::wstring CellText(const ProgramItem& item, int column) const;
@@ -83,6 +95,16 @@ private:
     HINSTANCE instance_ = nullptr;
     Settings settings_;
     ProgramService service_;
+    EnrichmentService enrichment_;
+    EnrichCache enrichCache_;
+
+    // Small-icon image list (16x16, 32-bit): program id -> image index.
+    HIMAGELIST iconList_ = nullptr;
+    int genericIconIndex_ = -1;
+    std::unordered_map<std::wstring, int> iconIndices_;
+    std::unordered_map<std::wstring, EnrichInfo> enrichInfo_;
+    uint64_t lastEnrichGeneration_ = 0;
+    int cacheSaveCounter_ = 0;
 
     std::shared_ptr<const EnumerationResult> result_;
     std::vector<const ProgramItem*> viewItems_;  // filtered + sorted

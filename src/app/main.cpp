@@ -1,5 +1,6 @@
 #include <windows.h>
 #include <shellapi.h>
+#include <objbase.h>
 
 #include <io.h>
 #include <fcntl.h>
@@ -83,6 +84,13 @@ int RunList(bool json) {
         WriteLine(L"  \"items\": [");
         for (size_t i = 0; i < r.items.size(); ++i) {
             const ProgramItem& it = r.items[i];
+            const wchar_t* sourceName = L"None";
+            switch (it.sizeSource) {
+            case unst::SizeSource::Estimated: sourceName = L"Estimated"; break;
+            case unst::SizeSource::Measured:  sourceName = L"Measured";  break;
+            case unst::SizeSource::Cached:    sourceName = L"Cached";    break;
+            case unst::SizeSource::None:      break;
+            }
             std::wstring line =
                 L"    {\"id\":\"" + unst::strutil::EscapeJson(it.id)
                 + L"\",\"root\":\"" + RootName(it.regRoot)
@@ -95,7 +103,14 @@ int RunList(bool json) {
                 + unst::strutil::EscapeJson(it.publisher)
                 + L"\",\"estimatedSizeKB\":"
                 + std::to_wstring(it.estimatedSizeKB)
-                + L",\"installDate\":\""
+                + L",\"sizeBytes\":"
+                + std::to_wstring(it.sizeBytes)
+                + L",\"sizeKnown\":"
+                + (it.sizeKnown ? L"true" : L"false")
+                + L",\"sizeSource\":\"" + sourceName
+                + L"\",\"iconPath\":\""
+                + unst::strutil::EscapeJson(it.iconPath)
+                + L"\",\"installDate\":\""
                 + unst::strutil::EscapeJson(it.installDate)
                 + L"\",\"installLocation\":\""
                 + unst::strutil::EscapeJson(it.installLocation)
@@ -167,20 +182,32 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR cmdLine,
         return 0;
     }
 
-    unst::MainWindow window;
-    if (!window.Create(hInstance, showCmd)) return 1;
+    // STA on the UI thread for shell icon/link APIs; workers initialize
+    // their own COM apartments.
+    ::CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
 
-    ACCEL accels[] = {
-        {FVIRTKEY, VK_F5, static_cast<WORD>(unst::IDM_REFRESH)}
-    };
-    HACCEL hAccel = ::CreateAcceleratorTableW(accels, 1);
-
-    MSG msg;
-    while (::GetMessageW(&msg, nullptr, 0, 0) > 0) {
-        if (!::TranslateAcceleratorW(window.Handle(), hAccel, &msg)) {
-            ::TranslateMessage(&msg);
-            ::DispatchMessageW(&msg);
+    int exitCode = 0;
+    {
+        unst::MainWindow window;
+        if (!window.Create(hInstance, showCmd)) {
+            ::CoUninitialize();
+            return 1;
         }
+
+        ACCEL accels[] = {
+            {FVIRTKEY, VK_F5, static_cast<WORD>(unst::IDM_REFRESH)}
+        };
+        HACCEL hAccel = ::CreateAcceleratorTableW(accels, 1);
+
+        MSG msg;
+        while (::GetMessageW(&msg, nullptr, 0, 0) > 0) {
+            if (!::TranslateAcceleratorW(window.Handle(), hAccel, &msg)) {
+                ::TranslateMessage(&msg);
+                ::DispatchMessageW(&msg);
+            }
+        }
+        exitCode = static_cast<int>(msg.wParam);
     }
-    return static_cast<int>(msg.wParam);
+    ::CoUninitialize();
+    return exitCode;
 }

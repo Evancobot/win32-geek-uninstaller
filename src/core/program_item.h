@@ -20,6 +20,13 @@ enum class Category {
     Hidden    // no DisplayName / ReleaseType / explicit hidden
 };
 
+enum class SizeSource {
+    None,       // nothing measured yet
+    Estimated,  // registry EstimatedSize only
+    Measured,   // live filesystem / MSI component walk
+    Cached      // reused from cache.xml
+};
+
 struct ProgramItem {
     std::wstring id;                 // FNV-1a hash of source + key name
     std::wstring keyName;            // registry subkey name under Uninstall
@@ -41,9 +48,24 @@ struct ProgramItem {
     bool     systemComponent = false;
     bool     windowsInstaller = false;
 
-    // Filled by later milestones (W3+)
-    uint64_t sizeBytes = 0;          // 0 = unknown for now
-    bool     sizeKnown = false;
+    // Filled by W3 enrichment (worker threads; GUI consumes via messages).
+    uint64_t   sizeBytes = 0;        // 0 = unknown
+    bool       sizeKnown = false;
+    SizeSource sizeSource = SizeSource::None;
+    std::wstring iconPath;           // exe/dll holding the icon; L"-" = negative cache
+    int        iconIndex = 0;
+};
+
+// UI-thread mirror of enrichment results keyed by ProgramItem::id. The
+// virtual list view reads this when supplying size/icon cells.
+struct EnrichInfo {
+    uint64_t   sizeBytes = 0;
+    bool       sizeKnown = false;
+    SizeSource sizeSource = SizeSource::None;
+    std::wstring resolvedLocation;
+    uint64_t   locationMtime = 0;
+    std::wstring iconPath;           // L"-" = negative icon lookup
+    int        iconIndex = 0;
 };
 
 } // namespace unst

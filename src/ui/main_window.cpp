@@ -2,12 +2,15 @@
 
 #include <commctrl.h>
 #include <shellapi.h>
+#include <windowsx.h>
 
 #include <algorithm>
 #include <cwchar>
 
 #include "app/single_instance.h"
 #include "infra/string_utils.h"
+#include "platform/size_calculator.h"
+#include "ui/properties_dialog.h"
 
 namespace unst {
 
@@ -39,6 +42,7 @@ LRESULT CALLBACK SearchSubclass(HWND h, UINT msg, WPARAM wp, LPARAM lp,
 
 MainWindow::~MainWindow() {
     if (font_) ::DeleteObject(font_);
+    if (iconList_) ImageList_Destroy(iconList_);
 }
 
 void MainWindow::RegisterClass(HINSTANCE hInstance) {
@@ -55,6 +59,7 @@ void MainWindow::RegisterClass(HINSTANCE hInstance) {
 bool MainWindow::Create(HINSTANCE hInstance, int showCmd) {
     instance_ = hInstance;
     settings_ = SettingsStore::Load();
+    enrichCache_ = EnrichCache::Load();
     activeCategory_ = settings_.lastCategory;
     dpi_ = static_cast<int>(
         ::GetDpiForWindow(::GetDesktopWindow()));
@@ -171,9 +176,19 @@ void MainWindow::CreateControls() {
         listView_, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER
                        | LVS_EX_LABELTIP);
 
-    // Force a comfortable row height for the scaled font.
-    HIMAGELIST iml = ImageList_Create(1, ScaleY(18, dpi_), ILC_COLOR32, 1, 1);
-    ListView_SetImageList(listView_, iml, LVSIL_SMALL);
+    // Real 16x16 32-bit icon list; the extra vertical span keeps the row
+    // height comfortable with the scaled font.
+    iconList_ = ImageList_Create(ScaleX(16, dpi_), ScaleY(18, dpi_),
+                                 ILC_COLOR32, 64, 32);
+    ListView_SetImageList(listView_, iconList_, LVSIL_SMALL);
+
+    SHFILEINFOW sfi = {};
+    if (::SHGetFileInfoW(L"x.exe", FILE_ATTRIBUTE_NORMAL, &sfi, sizeof(sfi),
+                         SHGFI_USEFILEATTRIBUTES | SHGFI_ICON
+                             | SHGFI_SMALLICON) && sfi.hIcon) {
+        genericIconIndex_ = ImageList_AddIcon(iconList_, sfi.hIcon);
+        ::DestroyIcon(sfi.hIcon);
+    }
 
     LVCOLUMNW col = {LVCF_FMT | LVCF_WIDTH | LVCF_TEXT};
     col.fmt = LVCFMT_LEFT;
@@ -233,6 +248,9 @@ void MainWindow::BuildMenu() {
                   L"\x6253\x5F00\x5B89\x88C5\x4F4D\x7F6E");  // 打开安装位置
     ::AppendMenuW(actionMenu, MF_STRING, IDM_OPEN_WEBSITE,
                   L"\x7A0B\x5E8F\x4E3B\x9875");  // 程序主页
+    ::AppendMenuW(actionMenu, MF_SEPARATOR, 0, nullptr);
+    ::AppendMenuW(actionMenu, MF_STRING, IDM_PROPERTIES,
+                  L"\x5C5E\x6027\x2026\tAlt+Enter");  // 属性…
     ::AppendMenuW(bar, MF_POPUP, reinterpret_cast<UINT_PTR>(actionMenu),
                   L"\x64CD\x4F5C(&A)");  // 操作(&A)
 
@@ -330,6 +348,80 @@ void MainWindow::OnEnumDone(WPARAM wp, LPARAM lp) {
     result_ = pending->result;
     delete pending;
     Refilter();
+
+    // Kick off size measurement + icon resolution on the worker pool.
+    enrichInfo_.clear();
+    enrichment_.Refresh(result_, enrichCache_, hwnd_, WM_UNST_ENRICH);
+    lastEnrichGeneration_ = enrichment_.CurrentGeneration();
+}
+
+void MainWindow::OnEnrich(WPARAM wp, LPARAM lp) {
+    auto* p = reinterpret_cast<PendingEnrich*>(lp);
+    if (!p) return;
+    if (wp != lastEnrichGeneration_) {
+        delete p;  // superseded by a newer enumeration
+        return;
+    }
+
+    EnrichInfo info;
+    info.sizeBytes = p->sizeBytes;
+    info.sizeKnown = p->sizeKnown;
+    info.sizeSource = p->sizeSource;
+    info.resolvedLocation = p->resolvedLocation;
+    info.locationMtime = p->locationMtime;
+    info.iconPath = p->iconPath;
+    info.iconIndex = p->iconIndex;
+    enrichInfo_[p->id] = info;
+    delete p;
+
+    // Redraw only currently visible rows; virtual list keeps this O(visible).
+    const int top = ListView_GetTopIndex(listView_);
+    int perPage = ListView_GetCountPerPage(listView_);
+    if (perPage <= 0) perPage = 1;
+    ListView_RedrawItems(listView_, top,
+                         top + perPage - 1);
+    UpdateStatusBar();
+    FlushProducedCache();
+}
+
+void MainWindow::FlushProducedCache() {
+    auto produced = enrichment_.TakeProducedEntries();
+    if (produced.empty()) return;
+    for (const auto& e : produced) enrichCache_.Put(e);
+    // Persist in batches rather than once per item (hundreds of items).
+    if (++cacheSaveCounter_ >= 16) {
+        enrichCache_.Save();
+        cacheSaveCounter_ = 0;
+    }
+}
+
+int MainWindow::IconIndexFor(const ProgramItem& item,
+                             const EnrichInfo* enrich) const {
+    const auto cached = iconIndices_.find(item.id);
+    if (cached != iconIndices_.end()) return cached->second;
+
+    HICON hIcon = nullptr;
+    const std::wstring& path =
+        enrich ? enrich->iconPath : item.iconPath;
+    const int index = enrich ? enrich->iconIndex : item.iconIndex;
+    if (!path.empty() && path != L"-") {
+        HICON small = nullptr;
+        HICON large = nullptr;
+        if (::ExtractIconExW(path.c_str(), index, &large, &small, 1) >= 1) {
+            hIcon = small ? small : large;
+            if (small && large && small != large) ::DestroyIcon(large);
+        }
+    }
+
+    int imageIndex = genericIconIndex_;
+    if (hIcon) {
+        imageIndex = ImageList_AddIcon(iconList_, hIcon);
+        ::DestroyIcon(hIcon);
+        if (imageIndex < 0) imageIndex = genericIconIndex_;
+    }
+    // const_cast: the lookup map is a memo, logically immutable per item.
+    const_cast<MainWindow*>(this)->iconIndices_[item.id] = imageIndex;
+    return imageIndex;
 }
 
 void MainWindow::Refilter() {
@@ -356,12 +448,21 @@ void MainWindow::Refilter() {
 void MainWindow::SortItems() {
     const bool asc = settings_.sortAscending;
     const int col = settings_.sortColumn;
+    auto effectiveKB = [this](const ProgramItem* p) -> uint64_t {
+        const auto it = enrichInfo_.find(p->id);
+        if (it != enrichInfo_.end() && it->second.sizeBytes > 0) {
+            return it->second.sizeBytes / 1024ull;
+        }
+        return p->estimatedSizeKB;
+    };
     std::sort(viewItems_.begin(), viewItems_.end(),
-              [col, asc](const ProgramItem* a, const ProgramItem* b) {
+              [col, asc, this, effectiveKB](const ProgramItem* a,
+                                            const ProgramItem* b) {
                   int cmp = 0;
                   if (col == 1) {
-                      cmp = a->estimatedSizeKB < b->estimatedSizeKB ? -1
-                          : a->estimatedSizeKB > b->estimatedSizeKB ? 1 : 0;
+                      const uint64_t sa = effectiveKB(a);
+                      const uint64_t sb = effectiveKB(b);
+                      cmp = sa < sb ? -1 : sa > sb ? 1 : 0;
                   } else if (col == 2) {
                       cmp = ::CompareStringOrdinal(
                                 a->installDate.c_str(), -1,
@@ -393,7 +494,15 @@ std::wstring MainWindow::CellText(const ProgramItem& item,
                                   int column) const {
     switch (column) {
     case 0: return item.displayName;
-    case 1: return strutil::FormatSizeKB(item.estimatedSizeKB);
+    case 1: {
+        const auto it = enrichInfo_.find(item.id);
+        if (it != enrichInfo_.end()
+            && (it->second.sizeKnown || it->second.sizeBytes > 0)) {
+            return strutil::FormatSizeBytes(it->second.sizeBytes,
+                                            it->second.sizeKnown);
+        }
+        return strutil::FormatSizeKB(item.estimatedSizeKB);
+    }
     case 2: return strutil::FormatInstallDate(item.installDate);
     default: return {};
     }
@@ -402,10 +511,19 @@ std::wstring MainWindow::CellText(const ProgramItem& item,
 void MainWindow::UpdateStatusBar() {
     if (!result_) return;
     const auto n = viewItems_.size();
-    uint64_t totalKB = 0;
-    for (const auto* p : viewItems_) totalKB += p->estimatedSizeKB;
+    uint64_t totalBytes = 0;
+    bool anyKnown = false;
+    for (const auto* p : viewItems_) {
+        const auto it = enrichInfo_.find(p->id);
+        if (it != enrichInfo_.end() && it->second.sizeBytes > 0) {
+            totalBytes += it->second.sizeBytes;
+            anyKnown = true;
+        } else {
+            totalBytes += static_cast<uint64_t>(p->estimatedSizeKB) * 1024ull;
+        }
+    }
     const std::wstring sizeText =
-        strutil::FormatSizeBytes(totalKB * 1024ull, totalKB > 0);
+        strutil::FormatSizeBytes(totalBytes, anyKnown);
 
     wchar_t left[256] = {};
     std::swprintf(
@@ -453,6 +571,57 @@ void MainWindow::OnColumnClick(int column) {
                          static_cast<int>(viewItems_.size()) - 1);
 }
 
+void MainWindow::OpenSelectedFolder() {
+    const ProgramItem* item = SelectedItem();
+    if (!item) return;
+    std::wstring location = item->installLocation;
+    if (location.empty()) {
+        const auto it = enrichInfo_.find(item->id);
+        if (it != enrichInfo_.end()) location = it->second.resolvedLocation;
+    }
+    if (location.empty()) {
+        location =
+            SizeCalculator::InferInstallLocation(item->uninstallString);
+    }
+    if (location.empty()
+        || ::GetFileAttributesW(location.c_str())
+               == INVALID_FILE_ATTRIBUTES) {
+        ::MessageBoxW(hwnd_,
+                      L"\x6CA1\x6709\x53EF\x7528\x7684\x5B89\x88C5\x4F4D\x7F6E\x3002",  // 没有可用的安装位置。
+                      L"Unst", MB_OK | MB_ICONINFORMATION);
+        return;
+    }
+    ::ShellExecuteW(hwnd_, L"explore", location.c_str(), nullptr, nullptr,
+                    SW_SHOWNORMAL);
+}
+
+void MainWindow::ShowSelectedProperties() {
+    const ProgramItem* item = SelectedItem();
+    if (!item) return;
+    const auto it = enrichInfo_.find(item->id);
+    const EnrichInfo* enrich =
+        it == enrichInfo_.end() ? nullptr : &it->second;
+    PropertiesDialog::ShowModal(instance_, hwnd_, *item, enrich);
+}
+
+void MainWindow::ShowContextMenu(int screenX, int screenY) {
+    const ProgramItem* item = SelectedItem();
+    HMENU menu = ::CreatePopupMenu();
+    const UINT flags = item ? MF_STRING : MF_STRING | MF_GRAYED;
+    ::AppendMenuW(menu, flags, IDM_UNINSTALL,
+                  L"\x5378\x8F7D\x2026");  // 卸载…
+    ::AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    ::AppendMenuW(menu, item ? MF_STRING : MF_STRING | MF_GRAYED,
+                  IDM_OPEN_FOLDER,
+                  L"\x6253\x5F00\x5B89\x88C5\x4F4D\x7F6E");  // 打开安装位置
+    ::AppendMenuW(menu, item ? MF_STRING : MF_STRING | MF_GRAYED,
+                  IDM_PROPERTIES,
+                  L"\x5C5E\x6027\x2026\tAlt+Enter");  // 属性…
+    ::TrackPopupMenu(menu, TPM_RIGHTBUTTON | TPM_RETURNCMD,
+                     screenX, screenY, 0, hwnd_, nullptr);
+    ::DestroyMenu(menu);
+}
+
 void MainWindow::OpenAboutDialog() {
     std::wstring text =
         L"Unst 0.1\n\n"
@@ -498,11 +667,18 @@ LRESULT MainWindow::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 auto* di = reinterpret_cast<NMLVDISPINFOW*>(lp);
                 const int idx = di->item.iItem;
                 if (idx >= 0 && idx < static_cast<int>(viewItems_.size())) {
+                    const ProgramItem& item = *viewItems_[idx];
                     if (di->item.mask & LVIF_TEXT) {
                         const std::wstring text =
-                            CellText(*viewItems_[idx], di->item.iSubItem);
+                            CellText(item, di->item.iSubItem);
                         ::wcsncpy_s(di->item.pszText, di->item.cchTextMax,
                                     text.c_str(), _TRUNCATE);
+                    }
+                    if (di->item.mask & LVIF_IMAGE) {
+                        const auto it = enrichInfo_.find(item.id);
+                        const EnrichInfo* enrich =
+                            it == enrichInfo_.end() ? nullptr : &it->second;
+                        di->item.iImage = IconIndexFor(item, enrich);
                     }
                 }
                 return 0;
@@ -510,6 +686,10 @@ LRESULT MainWindow::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (nm->code == LVN_COLUMNCLICK) {
                 auto* cc = reinterpret_cast<NMLISTVIEW*>(lp);
                 OnColumnClick(cc->iSubItem);
+                return 0;
+            }
+            if (nm->code == NM_DBLCLK) {
+                ShowSelectedProperties();
                 return 0;
             }
             if (nm->code == LVN_ODCACHEHINT || nm->code == LVN_GETEMPTYMARKUP) {
@@ -558,12 +738,17 @@ LRESULT MainWindow::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case IDM_VIEW_HIDDEN:
             ApplyCategory(2);
             return 0;
+        case IDM_OPEN_FOLDER:
+            OpenSelectedFolder();
+            return 0;
+        case IDM_PROPERTIES:
+            ShowSelectedProperties();
+            return 0;
         case IDM_UNINSTALL:
         case IDM_MODIFY:
         case IDM_FORCE_REMOVAL:
         case IDM_REMOVE_ENTRY:
         case IDM_OPEN_REGISTRY:
-        case IDM_OPEN_FOLDER:
         case IDM_OPEN_WEBSITE:
         case IDM_EXPORT_HTML:
         case IDM_THEME:
@@ -584,6 +769,40 @@ LRESULT MainWindow::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         OnEnumDone(wp, lp);
         return 0;
 
+    case WM_UNST_ENRICH:
+        OnEnrich(wp, lp);
+        return 0;
+
+    case WM_CONTEXTMENU: {
+        const auto menuHwnd = reinterpret_cast<HWND>(wp);
+        if (menuHwnd == listView_) {
+            const int sx = GET_X_LPARAM(lp);
+            const int sy = GET_Y_LPARAM(lp);
+            if (sx == -1 && sy == -1) {
+                // Keyboard invocation: anchor at the selected row's center.
+                const int sel =
+                    ListView_GetNextItem(listView_, -1, LVNI_SELECTED);
+                if (sel < 0) break;
+                RECT rc;
+                ListView_GetItemRect(listView_, sel, &rc, LVIR_BOUNDS);
+                POINT pt{(rc.left + rc.right) / 2,
+                         (rc.top + rc.bottom) / 2};
+                ::ClientToScreen(listView_, &pt);
+                ShowContextMenu(pt.x, pt.y);
+            } else {
+                ShowContextMenu(sx, sy);
+            }
+        }
+        return 0;
+    }
+
+    case WM_SYSKEYDOWN:
+        if (wp == VK_RETURN && (::GetKeyState(VK_MENU) & 0x8000)) {
+            ShowSelectedProperties();
+            return 0;
+        }
+        break;
+
     case WM_KEYDOWN:
         if (wp == VK_F5) {
             StartRefresh();
@@ -597,6 +816,8 @@ LRESULT MainWindow::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
     case WM_DESTROY:
         SaveSettingsOnExit();
+        FlushProducedCache();
+        enrichCache_.Save();
         ::PostQuitMessage(0);
         return 0;
 

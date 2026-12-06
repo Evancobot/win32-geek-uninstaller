@@ -12,12 +12,17 @@ set(UNST_SOURCES
     src/app/main.cpp
     src/app/single_instance.cpp
     src/ui/main_window.cpp
+    src/ui/properties_dialog.cpp
     src/core/classifier.cpp
     src/core/program_service.cpp
+    src/core/enrichment_service.cpp
     src/platform/registry.cpp
     src/platform/program_enumerator.cpp
+    src/platform/size_calculator.cpp
+    src/platform/icon_resolver.cpp
     src/infra/string_utils.cpp
     src/infra/settings.cpp
+    src/infra/enrich_cache.cpp
     res/app.rc)
 
 add_executable(unst WIN32 ${UNST_SOURCES})

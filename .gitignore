@@ -8,4 +8,6 @@
 *.log
 prefs.xml
 prefs.xml.tmp
+cache.xml
+cache.xml.tmp
 portable.flag
